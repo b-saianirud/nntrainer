@@ -119,6 +119,13 @@ public:
   virtual void allocateFSU();
 
   /**
+   * @brief Allocate the planned pool as a few large chunks, for an allocator
+   *        whose memory has to be registered with a device (see the
+   *        definition for the layout rules)
+   */
+  void allocateRegisteredChunks();
+
+  /**
    * @brief Get the allocated memory
    *
    * @param idx The token received from the requestMemory

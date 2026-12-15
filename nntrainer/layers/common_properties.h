@@ -1568,6 +1568,31 @@ public:
 };
 
 /**
+ * @brief Enable quantization-aware training (per-block Q4_0 fake-quant) on
+ * LoRA adapters. When set, loraA/loraB are fake-quantized to the Q4_0 grid
+ * during forward, with EMA-tracked per-block scales, and backward uses a
+ * straight-through gradient estimator.
+ */
+class LoraQAT : public Property<bool> {
+public:
+  static constexpr const char *key = "lora_qat"; /**< unique key to access */
+  using prop_tag = bool_prop_tag;                /**< property type */
+};
+
+/**
+ * @brief Store LoRA adapters as Q4_0 (4-bit, block size 32) for inference.
+ * Combined with lora_qat=true, the adapters are fake-quantized (with
+ * EMA-calibrated scales) during training and can be saved and loaded as real
+ * Q4_0 tensors that run through the W4A8 GEMM kernel at inference. Requires
+ * lora_rank to be a multiple of 32.
+ */
+class LoraWeightQ4 : public Property<bool> {
+public:
+  static constexpr const char *key = "lora_weight_q4"; /**< unique key */
+  using prop_tag = bool_prop_tag;                       /**< property type */
+};
+
+/**
  * @brief properties for getting the clipping value to clip the gradient by norm
  *
  */

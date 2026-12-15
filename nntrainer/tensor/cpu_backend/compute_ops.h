@@ -552,6 +552,120 @@ public:
   virtual void fc(Tensor &input, Tensor &weight, Tensor &output);
 
   /**
+   * @brief Forward matmul against a FROZEN, possibly quantized base weight:
+   *        output = input * weight, at the activation's full precision.
+   *
+   * @details LoRA fine-tuning keeps the base weight frozen in Q4_0/Q6_K and
+   * trains FP32 adapters on top. The fused W4A8 kernels behind dot() also
+   * quantize the activation to Q8_0, which adds noise training does not
+   * tolerate, so this op multiplies at the activation dtype instead (the
+   * weight is dequantized exactly). An accelerator overrides it to keep the
+   * weight resident on the device and must produce the same result, falling
+   * back to the base implementation for shapes or values it cannot take.
+   */
+  virtual void fc_frozen(Tensor &input, Tensor &weight, Tensor &output);
+
+  /**
+   * @brief Input gradient through a frozen base weight:
+   *        dx = dy * weight^T, at the activation's full precision.
+   *
+   * @details Backward counterpart of fc_frozen(). The weight gets no
+   * gradient, so no dW is produced. The LoRA term of dx is added by the
+   * caller.
+   */
+  virtual void fc_frozen_dgrad(const Tensor &dy, Tensor &weight, Tensor &dx);
+
+  /**
+   * @brief Projection through a frozen weight stored [out x in] (the layout
+   *        of a tied embedding / lm_head): output = input * weight^T.
+   *
+   * @details Same contract as fc_frozen() but for a weight whose rows are the
+   * output features, so no transpose is materialized. The weight is FP32 and
+   * is never updated.
+   */
+  virtual void fc_frozen_nt(Tensor &input, Tensor &weight, Tensor &output);
+
+  /**
+   * @brief Input gradient of fc_frozen_nt(): dx = dy * weight.
+   */
+  virtual void fc_frozen_nt_dgrad(const Tensor &dy, Tensor &weight, Tensor &dx);
+
+  /**
+   * @brief LoRA branch of a fully connected layer, forward:
+   *        tmp = scale * (x * A); out = tmp * B.
+   *
+   * @details A is [in x rank], B is [rank x out]; tmp is kept because the
+   * weight gradients need it. The caller adds out to the layer output. An
+   * accelerator may keep copies of the small factors resident; it refreshes
+   * them here, so the weights may change between calls (training steps) but
+   * must not change between this call and the matching backward calls.
+   */
+  virtual void lora_fwd(const Tensor &x, const Tensor &A, const Tensor &B,
+                        float scale, Tensor &tmp, Tensor &out);
+
+  /**
+   * @brief LoRA backward, first product: dtmp = scale * (dy * B^T),
+   *        shape [rows x rank]. Needs the factors of the preceding lora_fwd().
+   */
+  virtual void lora_dtmp(const Tensor &dy, const Tensor &B, float scale,
+                         Tensor &dtmp);
+
+  /**
+   * @brief LoRA backward, second product: dx += dtmp * A^T.
+   */
+  virtual void lora_dx(const Tensor &dtmp, const Tensor &A, Tensor &dx);
+
+  /**
+   * @brief Queue the LoRA input-gradient product acc = dtmp * A^T inside an
+   *        open asynchronous scope, into a caller buffer of rows(dtmp) * in
+   *        floats (the caller adds it to dx after async_end()).
+   *
+   * @details Same product as lora_dx() but deferred, so it can run while the
+   * caller computes on the CPU. Returns false, queuing nothing, when the
+   * backend cannot take the call; the caller then runs lora_dx().
+   */
+  virtual bool lora_dx_queue(const Tensor &, const Tensor &, float *) {
+    return false;
+  }
+
+  /**
+   * @brief Fused forward of a LoRA layer on a frozen quantized base:
+   *        hidden = input * weight; tmp = scale * (input * A); out = tmp * B.
+   *
+   * @details Same results as fc_frozen() followed by lora_fwd(), computed with
+   * fewer accelerator round trips (the two products that read only the input
+   * are queued together). Returns false, having left no result the caller must
+   * keep, when the backend cannot take the call; the caller then runs the two
+   * separate operators. The caller adds out to hidden.
+   */
+  virtual bool fc_frozen_lora_fwd(Tensor &, Tensor &, const Tensor &,
+                                  const Tensor &, float, Tensor &, Tensor &,
+                                  Tensor &) {
+    return false;
+  }
+
+  /**
+   * @brief Whether asynchronous scopes (below) actually overlap device and CPU
+   *        work. The CPU backend has none: the hooks do nothing and the
+   *        operations inside run synchronously.
+   */
+  virtual bool async_supported() const { return false; }
+
+  /**
+   * @brief Open an asynchronous scope. Whole-ops called inside it may queue
+   *        their device work and return before it has run; only whole-ops
+   *        that need no host post-processing of their output may be used
+   *        (fc_frozen_dgrad, lora_dtmp). Outputs are valid after async_end().
+   */
+  virtual void async_begin() {}
+
+  /** @brief Start the work queued so far on the device, without waiting. */
+  virtual void async_submit() {}
+
+  /** @brief Wait for all queued work; outputs become valid. */
+  virtual void async_end() {}
+
+  /**
    * @brief Optional one-time weight transform at load time, e.g. an
    *        accelerator repack. Default no-op; called from the layer's read()
    *        once the weights are in memory.

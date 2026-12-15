@@ -1558,6 +1558,10 @@ Tensor &Tensor::transpose(const std::string &direction, Tensor &output) const {
 
 void Tensor::reshape(const TensorDim &d) { itensor_->reshape(d); }
 
+void Tensor::setActiveHeight(unsigned int h) { itensor_->setActiveHeight(h); }
+
+void Tensor::setActiveWidth(unsigned int w) { itensor_->setActiveWidth(w); }
+
 void Tensor::fill(const Tensor &from, bool allocate) {
   if (allocate && this->empty()) {
     this->copy(from);

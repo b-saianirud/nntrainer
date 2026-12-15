@@ -335,6 +335,13 @@ public:
   void calcGradient();
 
   /**
+   * @brief Gradient and derivative in one call, if the layer supports it
+   * @return true if both were computed, false if the caller must run
+   * calcGradient() and calcDerivative()
+   */
+  bool calcBackwardFused();
+
+  /**
    * @brief this function helps exporting the layer in a predefined format,
    * while workarounding issue caused by templated function type eraser
    *

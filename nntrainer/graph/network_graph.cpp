@@ -12,6 +12,10 @@
  * @todo    Support multi-input graph.
  */
 
+#include <vector>
+#include <unordered_map>
+#include <cstdlib>
+#include <cstdio>
 #include <activation_layer.h>
 #include <addition_layer.h>
 #include <bn_layer.h>
@@ -281,6 +285,89 @@ void NetworkGraph::markNodesForBackwarding() {
   }
 }
 
+unsigned int NetworkGraph::beginDynamicSequence() {
+  static const bool enabled = [] {
+    const char *e = std::getenv("NNTR_DYN_SEQ");
+    return e != nullptr && e[0] == '1';
+  }();
+  if (!enabled || input_list.empty())
+    return 0;
+  Tensor *in = tensor_manager->getTensor(input_list[0]);
+  if (in == nullptr || in->empty())
+    return 0;
+  const TensorDim d = in->getDim();
+  if (d.batch() != 1 || d.channel() != 1 || d.height() != 1)
+    return 0; /// token ids are [1,1,1,S]
+  const unsigned int S = d.width();
+  for (const auto &name : label_list) { /// full-sequence loss labels are [1,1,1,S]
+    Tensor *lb = tensor_manager->getTensor(name);
+    if (lb != nullptr && !lb->empty() && lb->getDim().width() == S)
+      return 0;
+  }
+  const float *ids = in->getData<float>();
+  unsigned int used = 0; /// padding is id 0 placed after the real tokens
+  for (unsigned int i = S; i-- > 0;)
+    if (static_cast<unsigned int>(ids[i]) != 0u) {
+      used = i + 1;
+      break;
+    }
+  if (used == 0)
+    return 0;
+  static const unsigned int align = [] {
+    const char *e = std::getenv("NNTR_DYN_SEQ_ALIGN");
+    const unsigned long v = e ? std::strtoul(e, nullptr, 10) : 32ul;
+    return v == 0 ? 32u : static_cast<unsigned int>(v);
+  }();
+  const unsigned int L = ((used + align - 1) / align) * align;
+  if (L >= S)
+    return 0;
+
+  if (dyn_seq_full_ != S) { /// first use: find every tensor that follows S
+    dyn_seq_tensors_.clear();
+    dyn_seq_square_.clear();
+    for (auto iter = cbegin(); iter != cend(); iter++) {
+      if (!(*iter)->isFinalized())
+        continue;
+      (*iter)->getRunContext().forEachActivation([&](Tensor &t) {
+        if (!t.empty() && t.isAllocated() && t.batch() == 1 &&
+            t.height() == S) {
+          dyn_seq_tensors_.push_back(&t);
+          /// the attention-weight cache is [1,H,S,S]: identified by name, not
+          /// by width == S, because a hidden size can equal S (e.g. 1024)
+          if (t.width() == S &&
+              t.getName().find("train_attn_wt") != std::string::npos)
+            dyn_seq_square_.push_back(&t);
+        }
+      });
+    }
+    dyn_seq_full_ = S;
+  }
+  for (Tensor *t : dyn_seq_tensors_)
+    t->setActiveHeight(L);
+  for (Tensor *t : dyn_seq_square_)
+    t->setActiveWidth(L);
+  dyn_seq_active_ = true;
+  static const bool log = std::getenv("NNTR_DYN_SEQ_LOG") != nullptr;
+  if (log) {
+    static unsigned long calls = 0, rows_active = 0, rows_full = 0;
+    ++calls; rows_active += L; rows_full += S;
+    if (calls <= 4 || calls % 50 == 0)
+      std::fprintf(stderr, "DYNSEQ call %lu used %u -> L %u (S %u, %zu tensors, %zu square) mean rows %.1f%%\n",
+                   calls, used, L, S, dyn_seq_tensors_.size(), dyn_seq_square_.size(), 100.0 * rows_active / rows_full);
+  }
+  return L;
+}
+
+void NetworkGraph::endDynamicSequence() {
+  if (!dyn_seq_active_)
+    return;
+  for (Tensor *t : dyn_seq_tensors_)
+    t->setActiveHeight(dyn_seq_full_);
+  for (Tensor *t : dyn_seq_square_)
+    t->setActiveWidth(dyn_seq_full_);
+  dyn_seq_active_ = false;
+}
+
 void NetworkGraph::setBatchSize(unsigned int batch_size) {
   if (batch_size == this->batch_size)
     return;
@@ -506,6 +593,48 @@ bool NetworkGraph::backwarding(
   /** perform clipping of the gradients by global norm if any */
   if (lazy_weights.empty())
     return true;
+
+  /** EXPERIMENT (NNTR_GRAD_ACCUM=K): average the gradients of K consecutive
+   * iterations and apply one optimizer step per K, so a model that only fits
+   * a small batch trains with a larger effective batch. The sum lives in a
+   * side buffer (the gradient tensors are overwritten every iteration); at
+   * the K-th iteration the mean is written back into the gradient, then the
+   * usual global-norm clipping and the optimizer see it as one step. The
+   * iteration handed to the optimizer is the update count, so Adam's bias
+   * correction and the learning-rate schedule advance per update. */
+  static const int accum = []() {
+    const char *e = std::getenv("NNTR_GRAD_ACCUM");
+    const int v = e ? std::atoi(e) : 1;
+    return v > 1 ? v : 1;
+  }();
+  if (accum > 1) {
+    static std::unordered_map<const Weight *, std::vector<float>> sums;
+    static int micro = 0;
+    for (auto w : lazy_weights) {
+      Tensor &g = w->getGradientRef();
+      auto &sum = sums[w];
+      const size_t n = g.size();
+      if (sum.size() != n)
+        sum.assign(n, 0.0f);
+      const float *gd = g.getData<float>();
+      float *sd = sum.data();
+      for (size_t i = 0; i < n; ++i)
+        sd[i] += gd[i];
+    }
+    if (++micro % accum != 0)
+      return true;
+    const float inv = 1.0f / static_cast<float>(accum);
+    for (auto w : lazy_weights) {
+      Tensor &g = w->getGradientRef();
+      auto &sum = sums[w];
+      float *gd = g.getData<float>();
+      for (size_t i = 0; i < sum.size(); ++i) {
+        gd[i] = sum[i] * inv;
+        sum[i] = 0.0f;
+      }
+    }
+    iteration = iteration / accum;
+  }
 
   if (is_clip_grad) {
     /** calculate the global norm */

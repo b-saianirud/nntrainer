@@ -158,6 +158,26 @@ void TensorBase::reshape(const TensorDim &d) {
   strides = d.computeStrides();
 }
 
+void TensorBase::setActiveHeight(unsigned int h) {
+  if (dim.height() == h)
+    return;
+  NNTR_THROW_IF(!contiguous, std::invalid_argument)
+    << getName() << " is not contiguous, cannot change its active height.";
+  NNTR_THROW_IF(h == 0, std::invalid_argument) << "active height must be > 0";
+  dim.height(h);
+  strides = dim.computeStrides();
+}
+
+void TensorBase::setActiveWidth(unsigned int w) {
+  if (dim.width() == w)
+    return;
+  NNTR_THROW_IF(!contiguous, std::invalid_argument)
+    << getName() << " is not contiguous, cannot change its active width.";
+  NNTR_THROW_IF(w == 0, std::invalid_argument) << "active width must be > 0";
+  dim.width(w);
+  strides = dim.computeStrides();
+}
+
 void TensorBase::updateBatch(unsigned int batch) {
   if (dim.batch() == batch) {
     return;

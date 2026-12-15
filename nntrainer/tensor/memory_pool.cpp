@@ -123,12 +123,26 @@ void MemoryPool::allocate() {
   ml_logi("MemoryPool::allocate size: %zu allocator: %s", pool_size,
           allocator_->getName().c_str());
 
-  if (allocator_->getName() == "qnn") {
+  // QNN and the Hexagon FastRPC bridge (an allocator whose memory needs
+  // registering with the DSP) both allocate through an underlying RPC API whose
+  // size parameter is a 32-bit int (~2 GiB ceiling per call - see
+  // HexagonRpcAllocator/rpcmem_alloc). A single training-sized activation
+  // pool (every layer's backward-liveness tensors, easily 2+ GiB at real
+  // batch/seq_len) can't fit in one contiguous alloc() call, so both share
+  // this per-offset scheme instead: one physical buffer per distinct
+  // planned offset (the memory planner's peak live-tensor "slot" count, not
+  // per-tensor), each far below the single-allocation ceiling.
+  if (allocator_->needsRegister() && allocator_->getName() != "qnn") {
+    allocateRegisteredChunks();
+    return;
+  }
+
+  if (allocator_->getName() == "qnn" || allocator_->needsRegister()) {
     const auto &allocation_sizes =
       memory_size.empty() ? planned_memory_size_ : memory_size;
     NNTR_THROW_IF(allocation_sizes.size() != memory_offset.size(),
                   std::runtime_error)
-      << "QNN memory layout metadata is stale; call planLayout() before "
+      << "Memory layout metadata is stale; call planLayout() before "
          "allocate()";
 
     std::map<size_t, size_t> offset_size;
@@ -181,6 +195,79 @@ void MemoryPool::allocate() {
   msg.append(std::to_string(seq++));
   PROFILE_MEM_ALLOC(mem_pool, pool_size, msg);
 #endif
+}
+
+/**
+ * @brief Allocate the planned pool as a few large chunks for an allocator whose
+ *        memory has to be registered with a device (rpcmem mapped by the DSP).
+ *
+ * The one-buffer-per-planned-offset scheme gives every tensor group its own
+ * allocation: 1348 of them for a Qwen3-0.6B LoRA training graph, and a device
+ * mapping is a scarce, pinned resource (the DSP fails near 1.2k of them). Here
+ * the planned address range is cut into chunks of at most the allocator's
+ * single-allocation limit (rpcmem_alloc takes a 32-bit size): tensors inside a
+ * chunk keep the sharing the planner decided, a tensor that would cross the
+ * chunk end starts the next chunk. A chunk start is rounded down to a page, so
+ * every tensor keeps the alignment its planned offset has.
+ */
+void MemoryPool::allocateRegisteredChunks() {
+  const auto &allocation_sizes =
+    memory_size.empty() ? planned_memory_size_ : memory_size;
+  NNTR_THROW_IF(allocation_sizes.size() != memory_offset.size(),
+                std::runtime_error)
+    << "Memory layout metadata is stale; call planLayout() before allocate()";
+
+  std::map<size_t, size_t> offset_size;
+  for (size_t i = 0; i < memory_offset.size(); ++i) {
+    auto it = offset_size.find(memory_offset[i]);
+    if (it == offset_size.end())
+      offset_size[memory_offset[i]] = allocation_sizes[i];
+    else
+      it->second = std::max(it->second, allocation_sizes[i]);
+  }
+
+  size_t chunk_limit = static_cast<size_t>(1024) << 20;
+  if (const char *v = std::getenv("NNTR_RPC_POOL_CHUNK_MB")) {
+    const unsigned long mb = std::strtoul(v, nullptr, 10);
+    if (mb > 0 && mb < 2048)
+      chunk_limit = static_cast<size_t>(mb) << 20;
+  }
+
+  const size_t page = system_page_size();
+  struct Chunk {
+    size_t start;
+    size_t end;
+    void *ptr;
+  };
+  std::vector<Chunk> chunks;
+  for (auto &entry : offset_size) {
+    const size_t off = entry.first;
+    const size_t end = off + entry.second;
+    if (chunks.empty() || end - chunks.back().start > chunk_limit)
+      chunks.push_back({off - off % page, end, nullptr});
+    else
+      chunks.back().end = std::max(chunks.back().end, end);
+  }
+
+  size_t total = 0;
+  for (auto &c : chunks) {
+    allocator_->alloc(&c.ptr, c.end - c.start, page);
+    owned_buffers_.push_back(c.ptr);
+    total += c.end - c.start;
+  }
+  ml_logi("MemoryPool: %zu planned tensor groups placed in %zu registered "
+          "chunks, %zu bytes (planned pool %zu)",
+          offset_size.size(), chunks.size(), total, pool_size);
+
+  for (auto &offset : memory_offset) {
+    auto it = std::upper_bound(
+      chunks.begin(), chunks.end(), offset,
+      [](size_t value, const Chunk &c) { return value < c.start; });
+    NNTR_THROW_IF(it == chunks.begin(), std::runtime_error)
+      << "MemoryPool: offset " << offset << " is before the first chunk";
+    --it;
+    memory_ptrs.push_back(static_cast<char *>(it->ptr) + (offset - it->start));
+  }
 }
 
 void MemoryPool::allocateFSU() {

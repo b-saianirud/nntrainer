@@ -787,6 +787,24 @@ public:
   void reshape(const TensorDim &d);
 
   /**
+   * @brief     Change the logical height of an ALLOCATED tensor without touching
+   *            its buffer (dynamic sequence length, see NetworkGraph).
+   * @param[in] h new height, 1 <= h <= the height the buffer was allocated for
+   * @note      The tensor must be contiguous; only batch 1 is meaningful (the
+   *            per-sample stride shrinks with the height). Size and strides
+   *            follow the new height, so every consumer that reads getDim()
+   *            at run time sees the shorter tensor.
+   */
+  void setActiveHeight(unsigned int h);
+
+  /**
+   * @brief     Same as setActiveHeight for the width (square [S x S] tensors
+   *            such as the attention-weight cache, which must look exactly
+   *            like a tensor allocated for the shorter length).
+   */
+  void setActiveWidth(unsigned int w);
+
+  /**
    * @brief     return a copy of the Tensor Dim
    * @retval    TensorDim
    */

@@ -70,6 +70,7 @@ layer_sources = [
 ]
 
 layer_headers = [
+  'fc_layer.h',
   'layer_context.h',
   'layer_devel.h',
   'layer_impl.h',

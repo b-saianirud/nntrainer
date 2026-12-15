@@ -1800,6 +1800,19 @@ public:
   void reshape(const TensorDim &d);
 
   /**
+   * @brief     Change the logical height of an allocated tensor in place
+   *            (no reallocation). See TensorBase::setActiveHeight.
+   * @param[in] h new height
+   */
+  void setActiveHeight(unsigned int h);
+
+  /**
+   * @brief     Change the logical width of an allocated tensor in place.
+   * @param[in] w new width
+   */
+  void setActiveWidth(unsigned int w);
+
+  /**
    * @brief fill tensor data with current value,
    * if dimension is not exactly same, it is a hard error in this function
    * so, only stride is overriden to @a this

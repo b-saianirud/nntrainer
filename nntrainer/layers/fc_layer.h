@@ -19,6 +19,12 @@
 #include <common_properties.h>
 #include <layer_impl.h>
 
+#include <vector>
+#include <utility>
+#include <unordered_map>
+#include <string>
+#include <mutex>
+
 namespace nntrainer {
 
 /**
@@ -80,6 +86,14 @@ public:
   void calcGradient(RunLayerContext &context) override;
 
   /**
+   * @copydoc Layer::calcBackwardFused(RunLayerContext &context)
+   * @details LoRA on a frozen quantized base, when the op table can run an
+   * asynchronous scope: the derivative products go to the accelerator while
+   * the CPU computes dB, then dA.
+   */
+  bool calcBackwardFused(RunLayerContext &context) override;
+
+  /**
    * @copydoc Layer::exportTo(Exporter &exporter, ml::train::ExportMethods
    * method)
    */
@@ -120,7 +134,7 @@ public:
 private:
   float lora_scaling;
   std::tuple<props::Unit, props::LoraRank, props::LoraAlpha,
-             props::FusedActivation, props::PlanLastRowOnly>
+             props::FusedActivation, props::PlanLastRowOnly, props::LoraQAT>
     fc_props;                             /**< fc layer properties :
                                                 unit - number of output neurons,
                                                 lora_rank - rank of lora (optional)
@@ -134,6 +148,34 @@ private:
   std::array<unsigned int, 4> lora_idx;   /**< indices of the lora weights */
   std::unique_ptr<nntrainer::Quantizer> quantizer;
   bool skip_prefill = false;
+
+  /** Per-block Q4_0 quantization-aware training of the LoRA factors
+   *  (lora_qat). The forward runs on the Q4_0 images a_fq/b_fq of loraA/loraB;
+   *  the backward products use the same images and the gradients flow to the
+   *  FP32 masters unchanged (straight-through). The images live in layer-owned
+   *  buffers of fixed address, because an accelerator keys its device copies of
+   *  the factors by address. */
+  Tensor a_fq, b_fq;
+  std::vector<float> lora_a_block_d, lora_b_block_d; /**< EMA block scales */
+  float qat_momentum = 0.1f;
+  bool loraQAT() const {
+    return !std::get<props::LoraQAT>(fc_props).empty() &&
+           std::get<props::LoraQAT>(fc_props).get();
+  }
+  /** x -> Q4_0 image in out (same shape; allocated on first use); scales are
+   *  updated by EMA when update is set */
+  void fakeQuantizeQ4_0(const Tensor &x, Tensor &out,
+                        std::vector<float> &block_d, bool update);
+  std::string layer_name_; /**< captured in finalize(); keys the registry */
+
+public:
+  /** EMA block scales of a layer's two LoRA factors (A, B), published after
+   *  every QAT forward so the application can write the adapter as Q4_0 with
+   *  exactly the scales it trained against. Empty before the first forward. */
+  static std::pair<std::vector<float>, std::vector<float>>
+  getRegisteredBlockScales(const std::string &layer_name);
+
+private:
   ActiFunc acti_func; /**< inline fused activation; inert unless
                            fused_activation is set by the FusionRealizer */
 };

@@ -23,6 +23,7 @@
 #define __LAYER_DEVEL_H__
 #ifdef __cplusplus
 
+#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <string>
@@ -38,6 +39,38 @@
 namespace ml::train {
 class Layer;
 }
+
+
+namespace nntrainer_stream_only {
+/** EXPERIMENT (NNTR_STREAM_ONLY=1): the frozen Q4_0 weights are served from a
+ * device-side tile cache, so the host does not read them: the tensor memory is
+ * allocated but never touched and stays out of RAM. NNTR_STREAM_KEEP=a,b keeps
+ * (still loads) weights whose name contains any of the substrings, for the
+ * ones that must still run on the CPU. Only with explicit per-weight offsets. */
+inline bool skipHostRead(const std::string &name, bool is_q4_0) {
+  static const bool on = [] {
+    const char *v = std::getenv("NNTR_STREAM_ONLY");
+    return v != nullptr && v[0] == '1';
+  }();
+  if (!on || !is_q4_0)
+    return false;
+  static const std::string keep = [] {
+    const char *v = std::getenv("NNTR_STREAM_KEEP");
+    return std::string(v ? v : "");
+  }();
+  size_t pos = 0;
+  while (pos < keep.size()) {
+    size_t e = keep.find(',', pos);
+    if (e == std::string::npos)
+      e = keep.size();
+    const std::string tok = keep.substr(pos, e - pos);
+    if (!tok.empty() && name.find(tok) != std::string::npos)
+      return false;
+    pos = e + 1;
+  }
+  return true;
+}
+} // namespace nntrainer_stream_only
 
 namespace nntrainer {
 
@@ -246,6 +279,15 @@ public:
    * @note      Gradients must be set in weight gradient tensors.
    */
   virtual void calcGradient(RunLayerContext &context) {}
+
+  /**
+   * @brief     Backward pass for gradients and derivative in one call
+   * @details   Lets a layer overlap the two on different compute units (a
+   * device computing the derivative while the CPU computes the weight
+   * gradients). Only called when both are needed. Return false, having
+   * touched nothing, to get the usual calcGradient() + calcDerivative().
+   */
+  virtual bool calcBackwardFused(RunLayerContext &context) { return false; }
 
   /**
    * @brief     Pack the layer's weights into a backend-optimized layout
@@ -525,6 +567,12 @@ public:
         for (unsigned int i = 0; i < run_context.getNumWeights(); ++i) {
           /// @note shared weights are only be read at the first acecss
           if (run_context.isGradientFirstAccess(i)) {
+            if (read_from_offset &&
+                nntrainer_stream_only::skipHostRead(
+                  run_context.getWeight(i).getName(),
+                  run_context.getWeight(i).getDataType() ==
+                    TensorDim::DataType::Q4_0))
+              continue;
             run_context.getWeight(i).read(file, start_offset, read_from_offset,
                                           file_fd);
             if (run_context.isMixedPrecision(i) && trainable &&
@@ -578,6 +626,12 @@ public:
             // file_fd is forwarded so virtual weights (e.g. SlimMoE expert
             // tensors) can capture a long-lived fd for later mmap-on-demand
             // in activate(); non-virtual weights ignore it.
+            if (read_from_offset &&
+                nntrainer_stream_only::skipHostRead(
+                  run_context.getWeight(i).getName(),
+                  run_context.getWeight(i).getDataType() ==
+                    TensorDim::DataType::Q4_0))
+              continue;
             run_context.getWeight(i).read(src, start_offset, read_from_offset,
                                           file_fd);
             if (run_context.isMixedPrecision(i) && trainable &&

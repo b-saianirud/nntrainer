@@ -195,6 +195,28 @@ public:
   std::vector<std::shared_ptr<LayerNode>> getLayerNodes() const;
 
   /**
+   * @brief Dynamic sequence length for batch-1 training (opt-in NNTR_DYN_SEQ=1).
+   *
+   * The graph is allocated for a fixed training length S and samples shorter
+   * than S are right-padded with token id 0. Instead of reallocating for each
+   * length, shrink the LOGICAL height of every activation/derivative tensor
+   * from S to L (the real token count rounded up to NNTR_DYN_SEQ_ALIGN, default
+   * 32 so the DSP tile paths stay legal) for the current iteration. The
+   * buffers keep their size; layers read getDim() at run time, so the padding
+   * rows are simply never touched. Math is unchanged because padding sits after
+   * the real tokens and attention is causal.
+   * @return the active length L, or 0 if nothing was changed (disabled, batch
+   *         != 1, full-sequence-loss labels, or the sample already fills S)
+   */
+  unsigned int beginDynamicSequence();
+
+  /**
+   * @brief restore the full height of the tensors shrunk by
+   *        beginDynamicSequence (no-op if none were)
+   */
+  void endDynamicSequence();
+
+  /**
    * @brief     set batch size
    * @param[in] batch size
    */
@@ -612,6 +634,10 @@ private:
   GraphCore graph;              /** core graph object */
   bool compiled;                /**< if the model graph is compiled */
   unsigned int batch_size;      /**< current batch_size */
+  std::vector<Tensor *> dyn_seq_tensors_; /**< activations that follow S */
+  std::vector<Tensor *> dyn_seq_square_;  /**< [.,H,S,S] attention caches: width follows too */
+  unsigned int dyn_seq_full_ = 0;         /**< S the list was collected for */
+  bool dyn_seq_active_ = false;           /**< tensors currently shrunk */
   unsigned int graph_exec_end;  /**< Inclusive, last execution order of the
                                  given graph */
   LayerNode *backward_iter_end; /**< inclusive end node of the valid backward

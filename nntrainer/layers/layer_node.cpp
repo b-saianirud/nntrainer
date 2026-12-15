@@ -34,6 +34,7 @@
 #include <residency_policy.h>
 #include <time_dist.h>
 #include <tracer.h>
+#include <layer_times.h>
 #include <util_func.h>
 
 #if defined(ENABLE_OPENCL) && ENABLE_OPENCL == 1
@@ -895,7 +896,10 @@ void LayerNode::forwarding(bool training) {
     }
   }
 
-  layer->forwarding(*run_context, training);
+  {
+    ScopedLayerTime lt_(getName(), "F");
+    layer->forwarding(*run_context, training);
+  }
   reStoreData(false);
   PROFILE_TIME_END(forward_event_key);
   TRACE_MEMORY() << getName() + ": F";
@@ -942,7 +946,10 @@ void LayerNode::incremental_forwarding(unsigned int from, unsigned int to,
 void LayerNode::calcDerivative() {
   PROFILE_TIME_START(calc_deriv_event_key);
   PROFILE_MEM_ANNOTATE("CalcDerivative: " + getName());
-  layer->calcDerivative(*run_context);
+  {
+    ScopedLayerTime lt_(getName(), "D");
+    layer->calcDerivative(*run_context);
+  }
   PROFILE_TIME_END(calc_deriv_event_key);
   TRACE_MEMORY() << getName() + ": CD";
   TRACE_TIME() << getName() + ": CD";
@@ -961,6 +968,7 @@ void LayerNode::calcGradient() {
   PROFILE_TIME_START(calc_grad_event_key);
   if (needs_calc_gradient) {
     PROFILE_MEM_ANNOTATE("CalcGradient: " + getName());
+    ScopedLayerTime lt_(getName(), "G");
     layer->calcGradient(*run_context);
     TRACE_MEMORY() << getName() + ": CG";
     TRACE_TIME() << getName() + ": CG";
@@ -972,6 +980,14 @@ void LayerNode::calcGradient() {
     throw std::runtime_error("Running calcGradient() layer " + getName() +
                              " invalidated the context.");
 #endif
+}
+
+bool LayerNode::calcBackwardFused() {
+  if (!needs_calc_gradient || !needs_calc_derivative)
+    return false;
+  PROFILE_MEM_ANNOTATE("CalcBackwardFused: " + getName());
+  ScopedLayerTime lt_(getName(), "B");
+  return layer->calcBackwardFused(*run_context);
 }
 
 /**
@@ -1066,6 +1082,7 @@ void LayerNode::configureRunContext(const std::vector<Weight *> &weights,
   // step can tell CPU from GPU consumers at getInput/getOutput. Nothing reads
   // it yet; the default is CPU.
   run_context->setRunComputeEngine(toLayerComputeEngine(compute_engine));
+  run_context->setComputeEngineName(compute_engine);
 }
 
 /**

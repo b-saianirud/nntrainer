@@ -58,6 +58,7 @@ causallm_layer_dependencies += [
     causallm_rms_norm_dep,
     causallm_rms_norm_gpu_dep,
     # tie_word_embedding, lm_head and swiglu are core nntrainer layers
+    causallm_causal_lm_loss_dep,
     causallm_mha_core_dep,
     causallm_embedding_layer_dep,
     causallm_reshaped_rms_norm_dep,
@@ -351,6 +352,18 @@ e = executable('nntr_causallm',
 )
 
 
+lora_train_src = [
+    meson.current_source_dir() / 'lora_train.cpp',
+    meson.current_source_dir() / 'train_qwen3_lora.cpp',
+]
+
+e_lora_train = executable('nntr_lora_train',
+    lora_train_src,
+    include_directories: [causallm_inc, causallm_inc_minja_inc, causallm_inc_nlohmann_inc],
+    dependencies: [nntrainer_dep, nntrainer_ccapi_dep, causallm_layer_dependencies, causallm_dep],
+)
+
+
 quantize_src = [
     meson.current_source_dir() / 'quantize.cpp',
 ]
@@ -470,6 +483,57 @@ if get_option('enable-test')
     suite: 'unittests'
   )
 
+  # Finite-difference checks of the norm layers' calcDerivative/calcGradient
+  # (LoRA training backpropagates through the frozen norms).
+  unittest_norm_backward = executable(
+    'unittest_norm_backward',
+    meson.current_source_dir() / 'layers' / 'unittest_norm_backward.cpp',
+    dependencies: [nntrainer_dep, gtest_main_dep, causallm_rms_norm_dep,
+                   causallm_reshaped_rms_norm_dep],
+    include_directories: causallm_layer_inc,
+    build_by_default: true,
+    install: false,
+  )
+
+  test('unittest_norm_backward', unittest_norm_backward,
+    args: '--gtest_output=xml:@0@/@1@.xml'.format(meson.build_root(), 'unittest_norm_backward'),
+    timeout: 60,
+    suite: 'unittests'
+  )
+
+  # mha_core's training path: backward vs finite differences, forward vs the
+  # inference prefill. Host only: the DSP flash-attention bridge is optional.
+  unittest_mha_core_train = executable(
+    'unittest_mha_core_train',
+    meson.current_source_dir() / 'layers' / 'unittest_mha_core_train.cpp',
+    dependencies: [nntrainer_dep, gtest_main_dep, causallm_mha_core_dep],
+    include_directories: causallm_layer_inc,
+    build_by_default: true,
+    install: false,
+  )
+
+  test('unittest_mha_core_train', unittest_mha_core_train,
+    args: '--gtest_output=xml:@0@/@1@.xml'.format(meson.build_root(), 'unittest_mha_core_train'),
+    timeout: 60,
+    suite: 'unittests'
+  )
+
+  # causal_lm_loss: the full-sequence next-token loss LoRA training uses.
+  unittest_causal_lm_loss = executable(
+    'unittest_causal_lm_loss',
+    meson.current_source_dir() / 'layers' / 'unittest_causal_lm_loss.cpp',
+    dependencies: [nntrainer_dep, gtest_main_dep, causallm_causal_lm_loss_dep],
+    include_directories: causallm_layer_inc,
+    build_by_default: true,
+    install: false,
+  )
+
+  test('unittest_causal_lm_loss', unittest_causal_lm_loss,
+    args: '--gtest_output=xml:@0@/@1@.xml'.format(meson.build_root(), 'unittest_causal_lm_loss'),
+    timeout: 60,
+    suite: 'unittests'
+  )
+
   # KV window-ring rule (kv_ring.h): host-only, no GPU needed. Pins the
   # capacity formula and the row wrap that the model-side allocation and the
   # layer-side modulo map must both obey.
@@ -502,6 +566,24 @@ if get_option('enable-test')
   test('unittest_sampling', unittest_sampling,
     args: '--gtest_output=xml:@0@/@1@.xml'.format(meson.build_root(), 'unittest_sampling'),
     timeout: 60,
+    suite: 'unittests'
+  )
+
+  # LoRA training end to end on a tiny random Qwen3: compile, the freeze
+  # policy, a few steps, and the adapter save/load round trip.
+  unittest_qwen3_lora_training_smoke = executable(
+    'unittest_qwen3_lora_training_smoke',
+    meson.current_source_dir() / 'models' / 'unittest_qwen3_lora_training_smoke.cpp',
+    dependencies: [nntrainer_dep, nntrainer_ccapi_dep, gtest_main_dep,
+                   causallm_dep, causallm_layer_dependencies],
+    include_directories: causallm_inc,
+    build_by_default: true,
+    install: false,
+  )
+
+  test('unittest_qwen3_lora_training_smoke', unittest_qwen3_lora_training_smoke,
+    args: '--gtest_output=xml:@0@/@1@.xml'.format(meson.build_root(), 'unittest_qwen3_lora_training_smoke'),
+    timeout: 120,
     suite: 'unittests'
   )
 

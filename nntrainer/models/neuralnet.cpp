@@ -79,6 +79,7 @@
 #include <optimizer_context.h>
 #include <optional>
 #include <previous_input_realizer.h>
+#include <layer_times.h>
 #include <profiler.h>
 #include <qs4cx_tensor.h>
 #include <recurrent_realizer.h>
@@ -432,6 +433,46 @@ int NeuralNetwork::initialize(ExecutionMode mode) {
     exec_mode, input_conn,
     std::vector<Connection>(label_layers.begin(), label_layers.end()));
   NN_RETURN_STATUS();
+
+  // Only checkable now: the initialize() call just above is what runs
+  // LayerNode::finalize() on every node (via finalizeContext,
+  // network_graph.cpp:~1212), which is what copies the "engine=htp"
+  // property into the compute_engine member getComputeEngineType() reads
+  // (layer_node.cpp:637-639) - checking any earlier (e.g. in compile(),
+  // before finalize() has run at all) always sees the pre-finalize default.
+  // Still well before model_graph.allocateWeights() below actually allocates
+  // memory, so setComputeBackend()'s "before allocateTensors()/
+  // allocateWeights()" contract holds.
+  bool has_rpc_engine = false;
+  for (auto iter = model_graph.cbegin(); iter != model_graph.cend(); iter++) {
+    if ((*iter)->getComputeEngineType() != "htp")
+      continue;
+    // The htp context only hands out an rpcmem allocator when it runs the
+    // FastRPC bridge; with HexKL it keeps the CPU allocator and nothing here
+    // applies.
+    auto mem = Engine::Global().getRegisteredContext("htp")->getMemAllocator();
+    has_rpc_engine = mem != nullptr && mem->needsRegister();
+    break;
+  }
+
+  // Same rationale as the QNN setComputeBackend block in compile() above, for
+  // the FastRPC bridge: the allocator backs the activation tensors with rpcmem
+  // so the bridge can hand the DSP a pointer it maps directly, instead of
+  // memcpy-ing into a separate staging buffer on every accelerated GEMM call.
+  // Weights are uploaded to the DSP's own pinned arena by HexagonComputeOps
+  // separately (see hexagon_compute_ops.cpp's ensure_uploaded), so only the
+  // activation pool needs to move here - the same "tensor-only" split as QNN.
+  if (has_rpc_engine)
+    model_graph.setComputeBackend("", "htp");
+
+  // QNN and bridge activation tensors are rpcmem-backed and registered with
+  // the DSP, so their addresses must stay stable across decode tokens. Let
+  // inference() reuse the pool (allocate once) instead of reallocating per
+  // call. CPU/GPU keep the realloc-per-call behavior they need for correct
+  // tensor state. reuse_inference_tensor_pool_ was provisionally set from
+  // has_qnn_engine alone in compile() (has_rpc_engine wasn't knowable
+  // there) - OR in the bridge half now that it is.
+  reuse_inference_tensor_pool_ = reuse_inference_tensor_pool_ || has_rpc_engine;
 
   model_graph.setBatchSize(
     std::get<props::TrainingBatchSize>(model_flex_props));
@@ -839,7 +880,14 @@ void NeuralNetwork::backwarding(int iteration,
     PROFILE_MEM_ANNOTATE("CalcGradient: " + node->getName());
 
     bool apply_gradient = true;
-    if (node->getTrainable()) {
+    bool fused_done = false;
+    if (node->getTrainable() && !dynamic_training_opt.isGradientMode() &&
+        !model_graph.isMixedPrecision() && !stop_cb(userdata)) {
+      /** a layer may compute gradient and derivative together to overlap them
+       * on different compute units */
+      fused_done = node->calcBackwardFused();
+    }
+    if (node->getTrainable() && !fused_done) {
       /** If gradient optimization mode, then calculate gradient first */
       if (dynamic_training_opt.isGradientMode())
         node->calcGradient();
@@ -881,7 +929,7 @@ void NeuralNetwork::backwarding(int iteration,
       return true;
     }
 
-    if (node->needsCalcDerivative()) {
+    if (node->needsCalcDerivative() && !fused_done) {
       node->calcDerivative();
     }
 
@@ -889,6 +937,7 @@ void NeuralNetwork::backwarding(int iteration,
     PROFILE_MEM_ANNOTATE("ApplyGradient: " + node->getName());
 
     if (apply_gradient) {
+      ScopedLayerTime lt_apply_(std::string("NN"), "applyGradients");
       /// Apply gradient only at the end of the last shared weight access
       model_graph.applyGradients(
         node.get(), [iteration, opt_ = opt.get()](Weight &w) {
@@ -906,10 +955,18 @@ void NeuralNetwork::backwarding(int iteration,
 
   std::function<void(Weight &, int)> lazy_apply_grad_op =
     [opt_ = opt.get()](Weight &w, int iteration) -> void {
+    ScopedLayerTime lt_lazy_(std::string("NN"), "lazyApplyGradient");
     w.calcRegularizationGradient();
     w.calcWeightDecayGradient();
-    RunOptimizerContext opt_context(&w, iteration,
-                                    opt_->getLearningRate(iteration));
+    // NNTR_WARMUP=N: scale the learning rate by min(1, (update + 1) / N)
+    static const int warmup = []() {
+      const char *e = std::getenv("NNTR_WARMUP");
+      return e ? std::atoi(e) : 0;
+    }();
+    double lr_now = opt_->getLearningRate(iteration);
+    if (warmup > 0)
+      lr_now *= std::min(1.0, (static_cast<double>(iteration) + 1.0) / warmup);
+    RunOptimizerContext opt_context(&w, iteration, lr_now);
     opt_->applyGradient(opt_context);
   };
 
@@ -2709,7 +2766,17 @@ int NeuralNetwork::train(const std::vector<std::string> &values,
   model_graph.setBatchSize(
     std::get<props::TrainingBatchSize>(model_flex_props));
 
-  status = allocate(ExecutionMode::TRAIN);
+  // Model::compile(x, y, mode) already allocates the activation pool at this
+  // same TRAIN mode/batch size (see tensor_api_graph.cpp step 5). For a
+  // QNN/bridge graph that pool is rpcmem-backed and pinned with the DSP (see
+  // reuse_inference_tensor_pool_), so freeing and reallocating it here would
+  // hand the DSP a stale mapping ("buffer mapping failed"). allocateTensors()
+  // alone is a safe no-op if already allocated (see
+  // Manager::allocateTensors), so reuse compile()'s pool instead.
+  if (reuse_inference_tensor_pool_)
+    model_graph.allocateTensors(ExecutionMode::TRAIN);
+  else
+    status = allocate(ExecutionMode::TRAIN);
   NN_RETURN_STATUS();
 
   status =
@@ -2728,6 +2795,21 @@ int NeuralNetwork::train(const std::vector<std::string> &values,
 /**
  * @brief     Run NeuralNetwork train with callback function by user
  */
+namespace {
+/** Shrinks the graph to the current sample's real length for one iteration
+ *  (see NetworkGraph::beginDynamicSequence) and restores it on every exit. */
+struct DynSeqScope {
+  explicit DynSeqScope(NetworkGraph &graph) : g(graph) {
+    L = g.beginDynamicSequence();
+  }
+  ~DynSeqScope() { g.endDynamicSequence(); }
+  DynSeqScope(const DynSeqScope &) = delete;
+  DynSeqScope &operator=(const DynSeqScope &) = delete;
+  NetworkGraph &g;
+  unsigned int L = 0;
+};
+} // namespace
+
 int NeuralNetwork::train_run(
   std::function<bool(void *userdata)> stop_cb, void *stop_user_data,
   std::function<void(void *userdata)> epoch_complete_cb,
@@ -2813,8 +2895,16 @@ int NeuralNetwork::train_run(
   auto train_for_iteration =
     [this, stop_cb, stop_user_data](RunStats &stat, DataBuffer &buffer) {
       ml_logi("train for iteration");
-      forwarding(true, stop_cb, stop_user_data);
-      backwarding(iter++, stop_cb, stop_user_data);
+      DynSeqScope dyn_seq(model_graph); /// NNTR_DYN_SEQ=1: shrink to the real length
+      ScopedLayerTime lt_iter_(std::string("NN"), "iteration");
+      {
+        ScopedLayerTime lt_(std::string("NN"), "forwarding");
+        forwarding(true, stop_cb, stop_user_data);
+      }
+      {
+        ScopedLayerTime lt_(std::string("NN"), "backwarding");
+        backwarding(iter++, stop_cb, stop_user_data);
+      }
 
       // To avoid unconsidered memory leak, we need to clear the cache
       model_graph.flushCache();
@@ -2863,6 +2953,7 @@ int NeuralNetwork::train_run(
 
   auto eval_for_iteration = [this, batch_size, stop_cb, stop_user_data](
                               RunStats &stat, DataBuffer &buffer) {
+    DynSeqScope dyn_seq(model_graph);
     forwarding(false, stop_cb, stop_user_data);
   };
 

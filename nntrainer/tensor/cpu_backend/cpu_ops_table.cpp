@@ -16,13 +16,20 @@
  * dispatch picks the right symbol at link time.
  */
 
+#include <algorithm>
 #include <cpu_ops_table.h>
+#include <thread_manager.h>
+#include <fp16.h>
+#include <vector>
 
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
 #include <acti_func.h>
+#include <quantizer.h>
 #include <tensor.h>
 
 namespace nntrainer {
@@ -87,8 +94,21 @@ void elementwise2_rows(const Tensor &in1, const Tensor &in2, Tensor &out,
     const float *a = in1.getData<float>() + elem_off;
     const float *b = in2.getData<float>() + elem_off;
     float *o = out.getData<float>() + elem_off;
-    for (size_t i = 0; i < n; ++i)
-      o[i] = op(a[i], b[i]);
+    // Large training tensors are split across the compute threads; the
+    // decode-sized ones are not worth the hand-off.
+    constexpr size_t kChunk = 16384;
+    if (n >= 4 * kChunk) {
+      const size_t chunks = (n + kChunk - 1) / kChunk;
+      ThreadManager::Global().parallel_for(0, chunks, [&](size_t c) {
+        const size_t lo = c * kChunk;
+        const size_t hi = std::min(n, lo + kChunk);
+        for (size_t i = lo; i < hi; ++i)
+          o[i] = op(a[i], b[i]);
+      });
+    } else {
+      for (size_t i = 0; i < n; ++i)
+        o[i] = op(a[i], b[i]);
+    }
     break;
   }
 #ifdef ENABLE_FP16
@@ -346,6 +366,198 @@ void CpuComputeOps::residual_op(Tensor &hidden, const Tensor &input,
 
 void CpuComputeOps::fc(Tensor &input, Tensor &weight, Tensor &output) {
   input.dot(weight, output, false, false);
+}
+
+namespace {
+/** Q4_0/Q6_K weights are dequantized to the activation dtype; plain float
+ * weights are used as they are. */
+Tensor frozen_weight_view(Tensor &weight, Tdatatype act_dtype) {
+  switch (weight.getDataType()) {
+  case Tdatatype::Q4_0:
+    return Quantization::createQuantizer(QScheme::Q4_0)
+      ->dequantize(weight, act_dtype);
+  case Tdatatype::Q6_K:
+    return Quantization::createQuantizer(QScheme::Q6_K)
+      ->dequantize(weight, act_dtype);
+  default:
+    return weight;
+  }
+}
+} // namespace
+
+void CpuComputeOps::fc_frozen(Tensor &input, Tensor &weight, Tensor &output) {
+  Tensor w = frozen_weight_view(weight, input.getDataType());
+  input.dot(w, output, false, false);
+}
+
+namespace {
+/** EXPERIMENT (NNTR_BWD_REQUANT=1): round-trip a dequantized [in x out] weight
+ * through Q4_0 with the blocks running along `out` (the backward contraction),
+ * as a Q4_0 copy of the transposed weight would hold it. */
+void requantize_blocks_along_width(Tensor &w) {
+  float *d = w.getData<float>();
+  const size_t cols = w.width();
+  const size_t rows = w.size() / cols;
+  for (size_t r = 0; r < rows; ++r)
+    for (size_t c0 = 0; c0 + 32 <= cols; c0 += 32) {
+      float *b = d + r * cols + c0;
+      float amax = 0.0f, mx = 0.0f;
+      for (int i = 0; i < 32; ++i)
+        if (std::fabs(b[i]) > amax) {
+          amax = std::fabs(b[i]);
+          mx = b[i];
+        }
+      const float scale = mx / -8.0f;
+      const float scale16 = static_cast<float>(static_cast<_Float16>(scale));
+      const float id = scale != 0.0f ? 1.0f / scale : 0.0f;
+      for (int i = 0; i < 32; ++i) {
+        int q = static_cast<int>(b[i] * id + 8.5f);
+        q = std::min(15, std::max(0, q));
+        b[i] = static_cast<float>(q - 8) * scale16;
+      }
+    }
+}
+} // namespace
+
+void CpuComputeOps::fc_frozen_dgrad(const Tensor &dy, Tensor &weight,
+                                    Tensor &dx) {
+  Tensor w = frozen_weight_view(weight, dx.getDataType());
+  static const bool requant = [] {
+    const char *v = std::getenv("NNTR_BWD_REQUANT");
+    return v != nullptr && v[0] == '1';
+  }();
+  if (requant && weight.getDataType() == Tdatatype::Q4_0 &&
+      w.getDataType() == Tdatatype::FP32)
+    requantize_blocks_along_width(w);
+  dx.dot_deriv_wrt_1(w, dy, false, false);
+}
+
+void CpuComputeOps::lora_fwd(const Tensor &x, const Tensor &A, const Tensor &B,
+                             float scale, Tensor &tmp, Tensor &out) {
+  x.dot(A, tmp, false, false);
+  tmp.multiply_i(scale);
+  tmp.dot(B, out, false, false);
+}
+
+void CpuComputeOps::lora_dtmp(const Tensor &dy, const Tensor &B, float scale,
+                              Tensor &dtmp) {
+  dtmp.dot_deriv_wrt_1(B, dy, false, false, false);
+  dtmp.multiply_i(scale);
+}
+
+void CpuComputeOps::lora_dx(const Tensor &dtmp, const Tensor &A, Tensor &dx) {
+  dtmp.dot(A, dx, false, true, 1.0f);
+}
+
+namespace {
+/** One row of a plain ggml Q4_0 table (blocks of 32: fp16 scale + 16 bytes,
+ * element j < 16 in the low nibble of byte j, j >= 16 in the high nibble of
+ * byte j - 16) expanded to FP32. */
+inline void q4_0_row_to_f32(const uint8_t *row, unsigned int K, float *out) {
+  for (unsigned int b = 0; b < K / 32; ++b) {
+    const uint8_t *blk = row + static_cast<size_t>(b) * 18;
+    uint16_t h;
+    std::memcpy(&h, blk, 2);
+    const float d = compute_fp16_to_fp32(h);
+    const uint8_t *q = blk + 2;
+    float *o = out + b * 32;
+    for (int j = 0; j < 16; ++j) {
+      o[j] = static_cast<float>((q[j] & 0x0F) - 8) * d;
+      o[j + 16] = static_cast<float>((q[j] >> 4) - 8) * d;
+    }
+  }
+}
+} // namespace
+
+void CpuComputeOps::fc_frozen_nt(Tensor &input, Tensor &weight,
+                                 Tensor &output) {
+  if (weight.getDataType() != Tdatatype::Q4_0) {
+    input.dot(weight, output, false, true);
+    return;
+  }
+  {
+    static bool once = false;
+    if (!once) {
+      once = true;
+      std::fprintf(stderr, "LMQ4 fwd: CPU ops\n");
+    }
+  }
+  // plain Q4_0 table [N rows x K]: output[m][n] = sum_k input[m][k] * W[n][k]
+  const unsigned int M = input.size() / input.width();
+  const unsigned int K = input.width();
+  const unsigned int N = output.width();
+  const uint8_t *w = reinterpret_cast<const uint8_t *>(weight.getData());
+  const float *x = input.getData<float>();
+  float *y = output.getData<float>();
+  const size_t rowB = static_cast<size_t>(K / 32) * 18;
+  auto &tm = ThreadManager::Global();
+  const size_t chunk = 256;
+  tm.parallel_for(0, (N + chunk - 1) / chunk, [&](size_t c) {
+    std::vector<float> row(K);
+    const size_t n1 = std::min<size_t>(N, (c + 1) * chunk);
+    for (size_t n = c * chunk; n < n1; ++n) {
+      q4_0_row_to_f32(w + n * rowB, K, row.data());
+      for (unsigned int m = 0; m < M; ++m) {
+        float acc = 0.0f;
+        const float *xm = x + static_cast<size_t>(m) * K;
+        for (unsigned int k = 0; k < K; ++k)
+          acc += xm[k] * row[k];
+        y[static_cast<size_t>(m) * N + n] = acc;
+      }
+    }
+  });
+}
+
+void CpuComputeOps::fc_frozen_nt_dgrad(const Tensor &dy, Tensor &weight,
+                                       Tensor &dx) {
+  if (weight.getDataType() != Tdatatype::Q4_0) {
+    dy.dot(weight, dx, false, false);
+    return;
+  }
+  {
+    static bool once = false;
+    if (!once) {
+      once = true;
+      std::fprintf(stderr, "LMQ4 bwd: CPU ops\n");
+    }
+  }
+  // dx[m][k] = sum_n dy[m][n] * W[n][k], plain Q4_0 table [N rows x K]
+  const unsigned int N = dy.width();
+  const unsigned int M = dy.size() / N;
+  const unsigned int K = dx.width();
+  const uint8_t *w = reinterpret_cast<const uint8_t *>(weight.getData());
+  const float *g = dy.getData<float>();
+  float *out = dx.getData<float>();
+  const size_t rowB = static_cast<size_t>(K / 32) * 18;
+  const size_t chunk = 2048;
+  const size_t nchunks = (N + chunk - 1) / chunk;
+  std::vector<float> part(nchunks * M * K, 0.0f);
+  auto &tm = ThreadManager::Global();
+  tm.parallel_for(0, nchunks, [&](size_t c) {
+    std::vector<float> row(K);
+    float *acc = part.data() + c * M * K;
+    const size_t n1 = std::min<size_t>(N, (c + 1) * chunk);
+    for (size_t n = c * chunk; n < n1; ++n) {
+      bool any = false;
+      for (unsigned int m = 0; m < M && !any; ++m)
+        any = g[static_cast<size_t>(m) * N + n] != 0.0f;
+      if (!any)
+        continue;
+      q4_0_row_to_f32(w + n * rowB, K, row.data());
+      for (unsigned int m = 0; m < M; ++m) {
+        const float gv = g[static_cast<size_t>(m) * N + n];
+        float *am = acc + static_cast<size_t>(m) * K;
+        for (unsigned int k = 0; k < K; ++k)
+          am[k] += gv * row[k];
+      }
+    }
+  });
+  std::memset(out, 0, static_cast<size_t>(M) * K * sizeof(float));
+  for (size_t c = 0; c < nchunks; ++c) {
+    const float *a = part.data() + c * M * K;
+    for (size_t i = 0; i < static_cast<size_t>(M) * K; ++i)
+      out[i] += a[i];
+  }
 }
 
 void CpuComputeOps::apply_activation(Tensor &out, int act_type) {

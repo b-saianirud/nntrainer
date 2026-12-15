@@ -489,6 +489,22 @@ void RunLayerContext::updateTensor(unsigned int idx, unsigned int batch) {
   tensors[idx]->setBatchSize(batch);
 }
 
+void RunLayerContext::forEachActivation(
+  const std::function<void(Tensor &)> &fn) {
+  auto visit = [&fn](std::vector<Var_Grad *> &list) {
+    for (auto *vg : list) {
+      if (vg == nullptr)
+        continue;
+      fn(vg->getVariableRef());
+      if (vg->hasGradient())
+        fn(vg->getGradientRef());
+    }
+  };
+  visit(inputs);
+  visit(outputs);
+  visit(tensors);
+}
+
 void RunLayerContext::updateInput(unsigned int idx, TensorDim dimension) {
   inputs[idx]->updateDimension(dimension);
 }
